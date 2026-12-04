@@ -22,9 +22,85 @@ import math
 import cv2
 import numpy as np
 
+from scipy import ndimage
+
 from trapped_ball import _grow_leftovers, binarize, to_gray, trapped_ball_segment
 
 UNDO_LIMIT = 60
+
+
+class _StrokeSide:
+    """Which side of a drawn polyline a pixel centre lies on (+1 left, -1 right).
+
+    For a point nearest to a vertex, both segments meeting there decide: on the
+    convex side of a turn a point must be on that side of both segments, on the
+    reflex side of either. That keeps the inside of a sharp V 'inside' right up
+    to its tip.
+    """
+
+    def __init__(self, pts, offset=(0, 0)):
+        p = np.asarray(pts, np.float64) - np.asarray(offset, np.float64)   # (x, y) in window coords
+        keep = np.r_[True, np.hypot(*np.diff(p, axis=0).T) > 1e-6]
+        self.p = p[keep]
+
+    def sides(self, shape, origin, reach):
+        """Side per pixel of a window (shape, origin = (y0, x0) inside the crop);
+        0 where the pixel is farther than reach from the stroke or exactly on it."""
+        H, W = shape
+        out = np.zeros(shape, np.int8)
+        if len(self.p) < 2:
+            return out != 0, out
+        p = self.p - np.array([origin[1], origin[0]], np.float64)
+        A, B = p[:-1], p[1:]
+        S = len(A)
+        # each segment drawn with its own index: the nearest drawn pixel tells which
+        # few segments can be nearest, so the exact test only looks at those
+        seg_img = np.full(shape, -1, np.int32)
+        ia, ib = np.round(A).astype(np.int64), np.round(B).astype(np.int64)
+        lim = 1 << 20
+        for i in range(S):
+            a, b = np.clip(ia[i], -lim, lim), np.clip(ib[i], -lim, lim)
+            cv2.line(seg_img, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), i, 1, cv2.LINE_8)
+        drawn = seg_img >= 0
+        if not drawn.any():
+            return out != 0, out
+        d, (iy, ix) = ndimage.distance_transform_edt(~drawn, return_indices=True)
+        ys, xs = np.nonzero(d <= reach + 1.5)
+        j0 = seg_img[iy[ys, xs], ix[ys, xs]]
+        cand = np.clip(j0[:, None] + np.arange(-3, 4)[None], 0, S - 1)        # (N, 7)
+        P = np.stack([xs, ys], 1).astype(np.float64)
+        out[ys, xs] = self._side_of(P, A, B, cand)
+        return out != 0, out
+
+    @staticmethod
+    def _side_of(P, A, B, cand):
+        a, b = A[cand], B[cand]                        # (N, K, 2)
+        D = b - a
+        L2 = np.maximum((D ** 2).sum(2), 1e-12)
+        AP = P[:, None, :] - a
+        t = np.clip((AP * D).sum(2) / L2, 0.0, 1.0)
+        diff = AP - t[..., None] * D
+        k = (diff ** 2).sum(2).argmin(1)
+        n = np.arange(len(P))
+        seg = cand[n, k]
+        tj = t[n, k]
+        cross = lambda d, v: d[..., 0] * v[..., 1] - d[..., 1] * v[..., 0]
+        s = np.sign(cross(B[seg] - A[seg], P - A[seg]))
+        S = len(A)
+        # nearest point is a shared vertex: decide with both segments
+        for at, ia, ib in ((tj >= 1 - 1e-9, seg, seg + 1), (tj <= 1e-9, seg - 1, seg)):
+            m = at & (ia >= 0) & (ib < S)
+            if not m.any():
+                continue
+            ia_, ib_ = ia[m], ib[m]
+            v = B[ia_]
+            Da, Db = B[ia_] - A[ia_], B[ib_] - A[ib_]
+            sa, sb = cross(Da, P[m] - v), cross(Db, P[m] - v)
+            turn = cross(Da, Db)
+            left = np.where(turn > 0, (sa > 0) & (sb > 0), (sa > 0) | (sb > 0))
+            on = (sa == 0) & (sb == 0)
+            s[m] = np.where(on, 0, np.where(left, 1, -1))
+        return s.astype(np.int8)
 
 
 class RegionMap:
@@ -191,39 +267,19 @@ class RegionMap:
         bb = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
         before = self._state(bb) if record else None
 
-        lab_c, cut_c = self.labels[bb], on[bb]
+        lab_c, cut_c, free_c = self.labels[bb], on[bb], self.free[bb]
         min_piece = max(20, self.radius * self.radius)
         n_split = n_new = 0
-        free_c = self.free[bb]
         for L in affected.tolist():
-            M = lab_c == L
-            # connectivity only through fillable pixels: the region's own line pixels
-            # would otherwise connect the two sides around the end of the cut
-            pieces = M & free_c & ~cut_c
-            n, comp = cv2.connectedComponents(pieces.astype(np.uint8), connectivity=4)
-            if n <= 2:
-                continue
-            sizes = np.bincount(comp[pieces], minlength=n)
-            real = [i for i in range(1, n) if sizes[i] >= min_piece]
-            if len(real) < 2:
-                continue
-            # seeds = the real pieces; everything else in M (cut pixels, dust) goes to
-            # the nearest piece without leaving M -> the cut ends up zero-width
-            seed = np.zeros(comp.shape, np.int32)
-            for k, i in enumerate(real, 1):
-                seed[comp == i] = k
-            # grow inside M's fillable pixels (cut pixels count as fillable here),
-            # then line pixels go to the nearest piece
-            assign = _grow_leftovers(seed, M & (free_c | cut_c))
-            keep = max(range(1, len(real) + 1), key=lambda k: sizes[real[k - 1]])
-            for k in range(1, len(real) + 1):
-                if k == keep:
-                    continue
-                nl = self._new_label()
-                self.col[nl], self.filled[nl] = self.col[L], self.filled[L]
-                lab_c[M & (assign == k)] = nl
-                n_new += 1
-            n_split += 1
+            # work inside this region's own bounding box
+            Mfull = lab_c == L
+            rows, cols = np.nonzero(Mfull.any(1))[0], np.nonzero(Mfull.any(0))[0]
+            rw = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))
+            side = _StrokeSide(pts, offset=(bb[1].start + rw[1].start, bb[0].start + rw[0].start))
+            k = self._split_region(L, Mfull[rw], lab_c[rw], cut_c[rw], free_c[rw], side, min_piece)
+            if k:
+                n_split += 1
+                n_new += k
 
         if n_split:
             self.cuts.append(ipts)
@@ -231,6 +287,96 @@ class RegionMap:
                 self._record(bb, before)
             self.dirty = bb
         return dict(split=n_split, new=n_new)
+
+    def _split_region(self, L, M, lab, cut, free, side, min_piece) -> int:
+        """Split region L (mask M inside the window `lab`) along the cut. Returns new pieces.
+
+        A region can already consist of several separate parts: a merge joins
+        regions that a line keeps apart. Only a part that this cut divides is
+        split; the other parts keep label L, so merges survive a nearby cut.
+        Connectivity goes through fillable pixels only: the region's own line
+        pixels would otherwise connect the two sides around the end of a cut.
+        """
+        fm = M & free
+        _, pre = cv2.connectedComponents(fm.astype(np.uint8), connectivity=4)
+        pieces = fm & ~cut
+        n_post, post = cv2.connectedComponents(pieces.astype(np.uint8), connectivity=4)
+        sizes = np.bincount(post[pieces], minlength=n_post)
+        n_new = 0
+        for P in np.unique(pre[cut & fm]).tolist():
+            if P == 0:
+                continue
+            inP = pre == P
+            real = [c for c in np.unique(post[inP & pieces]).tolist() if c and sizes[c] >= min_piece]
+            if len(real) < 2:
+                continue                              # the cut does not divide this part
+            seed = np.zeros(post.shape, np.int32)
+            for k, c in enumerate(real, 1):
+                seed[post == c] = k
+            assign = self._assign_rest(seed, inP, side)
+            keep = max(range(1, len(real) + 1), key=lambda k: sizes[real[k - 1]])
+            for k in range(1, len(real) + 1):
+                if k == keep:
+                    continue
+                nl = self._new_label()
+                self.col[nl], self.filled[nl] = self.col[L], self.filled[L]
+                lab[inP & (assign == k)] = nl
+                n_new += 1
+        if n_new:
+            # the region's line pixels next to the new pieces follow the nearest
+            # fillable pixel of the region (only near what changed)
+            ys, xs = np.nonzero(fm & (lab != L))
+            Hc, Wc = lab.shape
+            pad = 16
+            w = (slice(max(ys.min() - pad, 0), min(ys.max() + 1 + pad, Hc)),
+                 slice(max(xs.min() - pad, 0), min(xs.max() + 1 + pad, Wc)))
+            Mw, fmw, labw = M[w], fm[w], lab[w]
+            line_px = Mw & ~fmw
+            if line_px.any() and fmw.any():
+                _, (iy, ix) = ndimage.distance_transform_edt(~fmw, return_indices=True)
+                labw[line_px] = labw[iy[line_px], ix[line_px]]
+        return n_new
+
+    @staticmethod
+    def _assign_rest(seed, part, side, reach=12):
+        """Give every pixel of `part` not yet in a piece (the cut's own pixels, dust at
+        a sharp tip) to a piece. Pixels near the stroke go to the nearest piece on the
+        SAME side of the drawn line as their centre, so the boundary follows the
+        stroke and sharp corners stay sharp. Anything left falls back to growing."""
+        assign = seed.copy()
+        todo = part & (seed == 0)
+        if not todo.any():
+            return assign
+        # work only around the pixels to assign (they lie along the stroke)
+        ys, xs = np.nonzero(todo)
+        H, W = seed.shape
+        pad = reach + 3
+        y0, y1 = max(ys.min() - pad, 0), min(ys.max() + 1 + pad, H)
+        x0, x1 = max(xs.min() - pad, 0), min(xs.max() + 1 + pad, W)
+        w = (slice(y0, y1), slice(x0, x1))
+        S, T = seed[w], todo[w]
+        near, s_px = side.sides(S.shape, (y0, x0), reach)      # side of the stroke per pixel (0 = far / on it)
+        for sgn in (1, -1):
+            known = (S > 0) & (s_px == sgn)
+            want = T & (s_px == sgn)
+            if not known.any() or not want.any():
+                continue
+            d, (iy, ix) = ndimage.distance_transform_edt(~known, return_indices=True)
+            ok = want & (d <= reach)
+            assign[w][ok] = S[iy[ok], ix[ok]]
+        A_w, part_w = assign[w], part[w]
+        left = part_w & (A_w == 0)
+        if left.any():                                         # centre exactly on the stroke: nearest piece
+            known = A_w > 0
+            if known.any():
+                d, (iy, ix) = ndimage.distance_transform_edt(~known, return_indices=True)
+                ok = left & (d <= reach)
+                A_w[ok] = A_w[iy[ok], ix[ok]]
+            left = part_w & (A_w == 0)
+            if left.any():                                     # rare: grow inside the window
+                grown = _grow_leftovers(A_w, part_w)
+                A_w[left] = grown[left]
+        return assign
 
     def _extend_ends(self, pts: np.ndarray) -> np.ndarray:
         max_ext = 2 * self.radius + 3
@@ -328,8 +474,9 @@ class RegionMap:
         cuts, self.cuts = self.cuts, []
         if replay_cuts:
             for c in cuts:
-                self.cut(c, record=False)
-                if not self.cuts or self.cuts[-1] is not c:
+                n0 = len(self.cuts)
+                self.cut(c, record=False)                        # stores the cut itself when it splits
+                if len(self.cuts) == n0:
                     self.cuts.append(np.asarray(c, np.int32))    # keep it even if it split nothing now
         self._carry_colors(old_labels, old_col, old_fil)
         self.undo_stack.append((full, before, self._state(full)))
