@@ -19,7 +19,7 @@ import time
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QFileDialog,
                                QFormLayout, QGridLayout, QHBoxLayout, QLabel, QMainWindow,
@@ -53,8 +53,13 @@ class Canvas(QWidget):
         self.hover_img = None       # (x0, y0, QImage) highlight of the hovered region
         self.pan_from = None
         self.space = False
+        self.mouse = None           # where Qt says the pointer is (widget coords); the crosshair is drawn here
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+        # The system cursor is hidden over the canvas and a crosshair is drawn at the
+        # exact event position instead: with some cursor themes / display scaling the
+        # system cursor image is drawn a few pixels away from where clicks land.
+        self.setCursor(Qt.BlankCursor)
 
     # ---- buffers
     def reset(self):
@@ -111,6 +116,39 @@ class Canvas(QWidget):
             pts = [QPointF(x * self.scale, y * self.scale) for x, y in self.stroke]
             for a, b in zip(pts, pts[1:]):
                 p.drawLine(a, b)
+        if self.mouse is not None and not self.space and self.pan_from is None:
+            self._draw_crosshair(p)
+
+    # ---- own cursor
+    ARM, GAP = 10, 3
+
+    def _draw_crosshair(self, p):
+        x, y = self.mouse.x(), self.mouse.y()
+        s = self.scale
+        p.setRenderHint(QPainter.Antialiasing, False)
+        if s >= 4:                      # outline the image pixel under the pointer
+            px, py = int(x / s) * s, int(y / s) * s
+            p.setPen(QPen(QColor(255, 255, 255), 1))
+            p.drawRect(QRectF(px - 1, py - 1, s + 1, s + 1))
+            p.setPen(QPen(QColor(0, 0, 0), 1))
+            p.drawRect(QRectF(px, py, s - 1, s - 1))
+        a, g = self.ARM, self.GAP
+        segs = [(QPointF(x - a, y), QPointF(x - g, y)), (QPointF(x + g, y), QPointF(x + a, y)),
+                (QPointF(x, y - a), QPointF(x, y - g)), (QPointF(x, y + g), QPointF(x, y + a))]
+        for color, width in ((QColor(255, 255, 255), 3), (QColor(0, 0, 0), 1)):
+            p.setPen(QPen(color, width))
+            for a_, b_ in segs:
+                p.drawLine(a_, b_)
+
+    def _cursor_rect(self, pos):
+        r = max(self.ARM + 3, int(self.scale) + 4)
+        return QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r).toAlignedRect()
+
+    def _move_cursor(self, pos):
+        old, self.mouse = self.mouse, QPointF(pos)
+        if old is not None:
+            self.update(self._cursor_rect(old))
+        self.update(self._cursor_rect(self.mouse))
 
     def _update_hover(self, x=None, y=None, force=False):
         rm = self.win.rm
@@ -142,8 +180,11 @@ class Canvas(QWidget):
         return ev.position().x() / self.scale, ev.position().y() / self.scale
 
     def mousePressEvent(self, ev):
+        self._move_cursor(ev.position())
         if ev.button() == Qt.MiddleButton or (ev.button() == Qt.LeftButton and self.space):
             self.pan_from = ev.globalPosition().toPoint()
+            self.setCursor(Qt.ClosedHandCursor)
+            self.update()
             return
         x, y = self._img_xy(ev)
         tool = self.win.tool
@@ -161,6 +202,7 @@ class Canvas(QWidget):
             sa.horizontalScrollBar().setValue(sa.horizontalScrollBar().value() - d.x())
             sa.verticalScrollBar().setValue(sa.verticalScrollBar().value() - d.y())
             return
+        self._move_cursor(ev.position())
         x, y = self._img_xy(ev)
         if self.stroke:
             self.stroke.append((x, y))
@@ -171,10 +213,14 @@ class Canvas(QWidget):
     def mouseReleaseEvent(self, ev):
         if self.pan_from is not None:
             self.pan_from = None
+            self.setCursor(Qt.OpenHandCursor if self.space else Qt.BlankCursor)
+            self.update()
             return
         if self.stroke:
             pts, self.stroke = self.stroke, []
-            self.win.stroke_done(pts)
+            # Screen: pixel i covers [i, i+1), centre i+0.5. The engine puts pixel
+            # centres on whole numbers, so shift by half a pixel before handing over.
+            self.win.stroke_done([(x - 0.5, y - 0.5) for x, y in pts])
 
     def wheelEvent(self, ev):
         if ev.modifiers() & Qt.ControlModifier:
@@ -193,11 +239,13 @@ class Canvas(QWidget):
     def keyReleaseEvent(self, ev):
         if ev.key() == Qt.Key_Space and not ev.isAutoRepeat():
             self.space = False
-            self.unsetCursor()
+            self.setCursor(Qt.BlankCursor)
+            self.update()
         else:
             super().keyReleaseEvent(ev)
 
     def leaveEvent(self, _):
+        self.mouse = None
         self.hover_label = None
         self.hover_img = None
         self.win.show_hover(None)
@@ -340,7 +388,7 @@ class MainWindow(QMainWindow):
             "cut": "拖一条线穿过要分开的区域。两端不用碰到线稿，差一点会自动接上。切开后两块都保留原来的颜色。",
             "merge": "从一个区域拖到其他区域，经过的区域都并入起点区域（用起点的颜色）。",
         }[k])
-        self.canvas.setCursor(Qt.CrossCursor if k != "fill" else Qt.PointingHandCursor)
+        self.canvas.setCursor(Qt.BlankCursor)          # the canvas draws its own crosshair
 
     def set_view(self, k):
         self.view = k
