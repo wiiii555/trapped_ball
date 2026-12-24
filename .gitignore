@@ -1,0 +1,3 @@
+.region_painter_venv/
+__pycache__/
+*.pyc
