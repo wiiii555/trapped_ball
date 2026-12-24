@@ -52,6 +52,8 @@ print(type(x), getattr(x, "dtype", ""), getattr(x, "shape", ""))
 | `radius` | `int` | — | 自动分割时球的最大半径 r |
 | `thresh` | `int` | — | 二值化阈值（0~255） |
 | `cuts` | `list[np.ndarray]` | 每条 `int32`, `(N, 2)`，每行 `(x, y)` | 画过的切割线（已含端点延伸），重新分割时重新套用 |
+| `_vcol` | `np.ndarray` 或 `None` | `int16`, `(cap,)` | 区域视图的配色：`VIEW_PALETTE` 里的序号，-1 = 还没分配。由区域图推出来的，不存进工程文件，也不参与撤销 |
+| `_vcol_check` | `bool` | — | 区域图变过（切割、合并、撤销/重做），下次刷新时要检查相邻区域有没有撞色 |
 
 **最关键的关系：颜色挂在区域上，不挂在像素上。** 某个像素显示的颜色是：
 
@@ -113,6 +115,7 @@ rgb = col[labels]        # labels 是 (H, W)，结果是 (H, W, 3)
 | `merge(points)` | 同上 | `int`：被并进来的区域数 |
 | `resegment(radius, thresh, replay_cuts)` | `int, int, bool` | `None` |
 | `view_rgb(mode, bb)` | `"fill"` 或 `"regions"`，矩形或 `None` | `np.ndarray uint8 (h, w, 3)` |
+| `update_view_colors()` | — | 矩形或 `None`：因为避开邻居而改了显示颜色的区域范围 |
 | `flats_rgba()` | — | `np.ndarray uint8 (H, W, 4)`，未填色处 alpha = 0 |
 | `composite_rgb()` | — | `np.ndarray uint8 (H, W, 3)` |
 
@@ -210,7 +213,7 @@ for k in d.files:
 
 ## 4. 一张图串起来
 
-```
+```console
 线稿文件 ──load_line_art──▶ line: uint8 (H,W)
                                │ binarize
                                ▼

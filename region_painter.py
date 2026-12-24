@@ -77,6 +77,12 @@ class Canvas(QWidget):
         """Redraw only what the last engine operation changed."""
         rm = self.win.rm
         d = rm.dirty
+        if d != "all":
+            extra = rm.update_view_colors()          # neighbours that had to change view colour
+            if extra is not None:
+                d = extra if d is None else (
+                    slice(min(d[0].start, extra[0].start), max(d[0].stop, extra[0].stop)),
+                    slice(min(d[1].start, extra[1].start), max(d[1].stop, extra[1].stop)))
         if d == "all":
             self.reset()
         elif d is not None:

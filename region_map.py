@@ -103,6 +103,16 @@ class _StrokeSide:
         return s.astype(np.int8)
 
 
+# Colours for the region view. Adjacent regions get different entries
+# (greedy map colouring), chosen to be as far apart as possible in Lab.
+VIEW_PALETTE = np.array([
+    (240, 110, 110), (250, 170, 70), (240, 220, 90), (160, 215, 90),
+    (80, 180, 120), (90, 205, 210), (100, 150, 235), (165, 125, 230),
+    (235, 130, 205), (175, 125, 85), (70, 130, 150), (170, 70, 100)], np.uint8)
+_PAL_LAB = cv2.cvtColor(VIEW_PALETTE[None], cv2.COLOR_RGB2LAB)[0].astype(np.float32)
+_PAL_DIST = np.sqrt(((_PAL_LAB[:, None] - _PAL_LAB[None]) ** 2).sum(-1))
+
+
 class RegionMap:
     def __init__(self, line_img: np.ndarray, radius: int = 5, thresh: int = 200, segment: bool = True):
         self.line = to_gray(line_img)
@@ -112,6 +122,8 @@ class RegionMap:
         self.undo_stack: list = []
         self.redo_stack: list = []
         self.dirty = "all"                         # what the last operation changed (for redraw)
+        self._vcol = None                          # region-view palette index per label (derived, not saved)
+        self._vcol_check = True                    # labels changed -> re-check neighbour colours
         self.free = binarize(self.line, self.thresh)
         if segment:
             self.labels = self._segment()
@@ -176,6 +188,7 @@ class RegionMap:
             self.free = binarize(self.line, self.thresh)
         if bb is not None:
             self.labels[bb] = st["lab"]
+            self._vcol_check = True
         self.col, self.filled, self.next_label = st["col"].copy(), st["fil"].copy(), st["nxt"]
         self.cuts = list(st["cuts"])
 
@@ -282,6 +295,7 @@ class RegionMap:
                 n_new += k
 
         if n_split:
+            self._vcol_check = True
             self.cuts.append(ipts)
             if record:
                 self._record(bb, before)
@@ -448,6 +462,7 @@ class RegionMap:
         bb = (slice(min(y0, tb[0]), max(y1, tb[1])), slice(min(x0, tb[2]), max(x1, tb[3])))
         before = self._state(bb)
         self.labels[m] = target
+        self._vcol_check = True
         self._record(bb, before)
         self.dirty = bb
         return len(others)
@@ -479,6 +494,7 @@ class RegionMap:
                 if len(self.cuts) == n0:
                     self.cuts.append(np.asarray(c, np.int32))    # keep it even if it split nothing now
         self._carry_colors(old_labels, old_col, old_fil)
+        self._vcol = None
         self.undo_stack.append((full, before, self._state(full)))
         self.redo_stack.clear()
         self.dirty = "all"
@@ -498,14 +514,72 @@ class RegionMap:
                 self.col[a], self.filled[a] = old_col[b], True
 
     # ------------------------------------------------------------------ output
+    def _adjacency(self) -> dict:
+        """label -> array of labels it touches (4-neighbour pixel pairs)."""
+        L = self.labels
+        a = np.concatenate([L[:, :-1][L[:, :-1] != L[:, 1:]], L[:-1][L[:-1] != L[1:]]])
+        b = np.concatenate([L[:, 1:][L[:, :-1] != L[:, 1:]], L[1:][L[:-1] != L[1:]]])
+        lo, hi = np.minimum(a, b).astype(np.int64), np.maximum(a, b).astype(np.int64)
+        key = np.unique(lo * (int(L.max()) + 1) + hi)
+        lo, hi = key // (int(L.max()) + 1), key % (int(L.max()) + 1)
+        both = np.concatenate([lo, hi]), np.concatenate([hi, lo])
+        order = np.argsort(both[0], kind="stable")
+        src, dst = both[0][order], both[1][order]
+        ids, start = np.unique(src, return_index=True)
+        return dict(zip(ids.tolist(), np.split(dst, start[1:])))
+
+    def update_view_colors(self):
+        """Give touching regions different region-view colours.
+
+        Only regions that are new or now touch a same-coloured neighbour are
+        recoloured, so the rest of the view stays stable. Returns the bounding
+        box of what changed colour (None if nothing did)."""
+        cap = len(self.col)
+        fresh = self._vcol is None
+        if fresh:
+            self._vcol = np.full(cap, -1, np.int16)
+        elif len(self._vcol) < cap:
+            self._vcol = np.r_[self._vcol, np.full(cap - len(self._vcol), -1, np.int16)]
+        if not (fresh or self._vcol_check):
+            return None
+        self._vcol_check = False
+        v = self._vcol
+        adj = self._adjacency()
+        present = np.nonzero(np.bincount(self.labels.ravel(), minlength=cap))[0]
+        if fresh:
+            todo = sorted(present.tolist(), key=lambda k: -len(adj.get(k, ())))  # most neighbours first
+        else:
+            todo = set(present[v[present] < 0].tolist())
+            for a, nb in adj.items():
+                if v[a] >= 0:
+                    clash = nb[(nb > a) & (v[nb] == v[a])]
+                    todo.update(clash.tolist())          # the newer region gives way
+            todo = sorted(todo)
+        old = v.copy()
+        v[todo] = -1
+        use = np.bincount(v[v >= 0], minlength=len(VIEW_PALETTE)).astype(np.float64)
+        for k in todo:
+            nc = v[adj.get(k, np.zeros(0, np.int64))]
+            nc = nc[nc >= 0]
+            if len(nc):
+                score = _PAL_DIST[:, nc].min(1)           # distance to the closest neighbour colour
+            else:
+                score = np.full(len(VIEW_PALETTE), 1000.0)
+            score = score - 1e-3 * use                     # tie-break: spread colours evenly
+            if old[k] >= 0 and (len(nc) == 0 or old[k] not in nc):
+                score[old[k]] += 1e6                       # keep the old colour when it still works
+            c = int(np.argmax(score))
+            v[k] = c
+            use[c] += 1
+        if fresh:
+            return None
+        changed = [k for k in todo if v[k] != old[k]]
+        return self._bbox_of(changed) if changed else None
+
     def region_colors(self) -> np.ndarray:
-        """Stable pseudo-random colour per region id (for the region view)."""
-        ids = np.arange(self.next_label, dtype=np.float64)
-        hsv = np.stack([(ids * 0.61803398875 % 1.0) * 180,
-                        110 + (ids * 0.3819660113 % 1.0) * 80,
-                        np.full_like(ids, 235)], 1).astype(np.uint8)
-        rgb = cv2.cvtColor(hsv[None], cv2.COLOR_HSV2RGB)[0]
-        return rgb
+        """Colour per region id for the region view (neighbours differ)."""
+        self.update_view_colors()
+        return VIEW_PALETTE[np.maximum(self._vcol, 0)]
 
     def view_rgb(self, mode: str = "fill", bb=None) -> np.ndarray:
         """Display colours (no line art) for the whole image or a window.
